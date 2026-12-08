@@ -1,161 +1,206 @@
-# Unit 3 Architectural and Fundamental System Models
+# 1. Architectural Model (CDK5 Section 2.3)
 
-**Course:** COSC 3657 Distributed Systems
-**CDK5 coverage:** Sections 2.3 and 2.4
-**Assigned scenario in this codebase:** Track 3 - Communication Decay and Mesh Relay
-**Group members:** `<Add group members>`
+## 1.1 Communicating Entities
 
-This report describes the provided Unit 3 implementation and models how it is intended to behave as a distributed swarm. It distinguishes implemented behavior from deployment assumptions: the demo currently creates telemetry snapshots in the Python process, while the robot pods are placeholder containers rather than telemetry-publishing robot applications.
+CDK5 distinguishes between system-oriented entities, such as nodes, processes, and threads, and problem-oriented entities, such as objects, components, and services (pp. 42–43). The swarm incorporates both perspectives, with Kubernetes providing the system-level infrastructure and Python modules providing the application-specific functionality.
 
-## 1. Architectural Model - CDK5 Section 2.3
-
-### 1.1 System architecture
-
-<!-- mermaid-checked: no \n, no em-dash/en-dash, no {} in labels, subgraphs are id["label"], arrows are -->|"label"|, all subgraphs closed by end, ids unique -->
 ```mermaid
 flowchart TD
-    subgraph ArchEdge["Simulated edge tier"]
-        ArchA0["robot-a0 agent pod"]
-        ArchA1["robot-a1 agent pod"]
-        ArchA2["robot-a2 agent pod"]
-        ArchA3["robot-a3 agent pod"]
-    end
-    subgraph ArchControl["Centralized control tier"]
-        ArchSnapshot["Telemetry state snapshot"]
-        ArchScenario["Track 3 scenario and Q bounds"]
-        ArchSolver["E-CARGO GRA ILP solver"]
-        ArchOrchestrator["Swarm orchestrator"]
-        ArchAPI["Kubernetes API server"]
-        ArchEtcd[("etcd cluster state")]
+    subgraph Edge["Tier 1 - Simulated Edge Robot Fleet"]
+        A0["robot-a0"]
+        A1["robot-a1"]
+        A2["robot-a2"]
+        A3["robot-a3"]
     end
 
-    ArchA0 -.->|"telemetry concept; simulated in process"| ArchSnapshot
-    ArchA1 -.->|"telemetry concept; simulated in process"| ArchSnapshot
-    ArchA2 -.->|"telemetry concept; simulated in process"| ArchSnapshot
-    ArchA3 -.->|"telemetry concept; simulated in process"| ArchSnapshot
-    ArchSnapshot -->|"snapshot passed to scenario"| ArchScenario
-    ArchScenario -->|"qualification matrix Q and role bounds L"| ArchSolver
-    ArchSolver -->|"optimal assignment matrix X"| ArchOrchestrator
-    ArchOrchestrator -->|"HTTPS API read and conditional PATCH"| ArchAPI
-    ArchAPI -->|"persist accepted object changes"| ArchEtcd
-    ArchEtcd -->|"object state response"| ArchAPI
-    ArchAPI -->|"read or patch response"| ArchOrchestrator
+    subgraph Controller["Tier 2 - Centralized Python Controller"]
+        T["Telemetry State Bus"]
+        D["Track 3 Event Injection"]
+        J["Pending Cargo Jobs"]
+        S["Scenario Module"]
+        G["E-CARGO GRA Solver"]
+        O["Swarm Orchestrator"]
+
+        D -->|"Modify simulated telemetry"| T
+        T -->|"Agent telemetry snapshot"| S
+        J -->|"Mission demand"| S
+        S -->|"Q, L_min, L_max"| G
+        G -->|"Optimal assignment X"| O
+    end
+
+    subgraph K8s["Tier 3 - Kubernetes Control Plane"]
+        API["Kubernetes API Server"]
+        DB[("etcd")]
+        API <-->|"Cluster state"| DB
+    end
+
+    A0 -.-> T
+    A1 -.-> T
+    A2 -.-> T
+    A3 -.-> T
+
+    O -->|"HTTPS GET / PATCH"| API
+    API -->|"API response"| O
+    API -->|"Update pod role metadata"| Edge
+
+    classDef edge fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
+    classDef control fill:#f3e8ff,stroke:#9333ea,color:#581c87
+    classDef infra fill:#dcfce7,stroke:#16a34a,color:#14532d
+
+    class A0,A1,A2,A3 edge
+    class T,D,J,S,G,O control
+    class API,DB infra
 ```
 
-### 1.2 Communicating entities and placement
+*Figure 1: E-CARGO swarm architecture. Dashed arrows represent conceptual telemetry communication, while solid arrows represent implemented data flow and control operations.*
 
-| Entity | Tier and role | Implemented behavior |
-|---|---|---|
-| `robot-a0` through `robot-a3` | Simulated edge agents; each represents a robot with different battery, sensor, payload, RSSI, and distance values. | `manifests/swarm_fleet.yaml` creates four placeholder pods. Their containers only sleep; they do not collect or transmit telemetry. |
-| Telemetry state bus | Logical boundary between agent state and the controller. | `core/telemetry_bus.py` defines `AgentTelemetry` and returns a Python dictionary snapshot. It is not a deployed message broker or a network pub-sub service. |
-| Track scenario | Control-side policy; translates telemetry and pending jobs into qualifications and staffing bounds. | `scenarios/group_scenario.py` injects the Track 3 RSSI/distance event and calculates `Q`, `L_min`, and `L_max`. |
-| E-CARGO GRA solver | Control-side decision component. | `core/ecargo_gra_solver.py` uses PuLP to maximize total qualification subject to one role per agent and role capacity bounds. |
-| Swarm orchestrator | Control-side adapter and reconciliation step. | `core/swarm_orchestrator.py` reads each pod's current `ecargo.role`, then patches the label only when the calculated role differs. |
-| Kubernetes API server and etcd | Central cluster control plane and persistent cluster state. | The Kubernetes API server authenticates and validates client requests and coordinates persistence in etcd. The demo accesses pods through the Kubernetes Python client; etcd is not called directly. |
+### Architectural Components
 
-The manifest places four independent pods in a Kind cluster, which is a local Kubernetes simulation. The pods stand in for edge robots, while the Python demo process, solver, and Kubernetes API are logically centralized. A real deployment could place robot agents on separate edge nodes and run the controller near the cluster control plane; this repository does not configure that physical topology.
+| Entity | Placement | Role and Implementation |
+| :--- | :--- | :--- |
+| **Robot agent pods** | Simulated edge tier | Four Kubernetes pods representing heterogeneous robots. Each has a unique identity and an `ecargo.role` label identifying its assigned responsibility. |
+| **Telemetry state bus** | Centralized Python process | `telemetry_bus.py` provides a snapshot of agent battery levels, LiDAR health, payload capacity, signal strength, distance, and pending cargo jobs. |
+| **Scenario module** | Centralized Python process | `group_scenario.py` evaluates telemetry to calculate agent qualification scores and role staffing requirements. It also simulates the Track 3 communication decay event. |
+| **E-CARGO GRA solver** | Centralized controller, locally invoked solver | `ecargo_gra_solver.py` uses integer linear programming to maximize overall swarm utility while satisfying role staffing constraints. |
+| **Swarm orchestrator** | Centralized Python process | `swarm_orchestrator.py` coordinates optimization, retrieves current pod roles, and applies necessary metadata changes through the Kubernetes API. |
+| **Kubernetes API server** | Kubernetes control plane | Provides a remote interface for retrieving and modifying Kubernetes resources. |
+| **etcd** | Kubernetes control plane | Provides persistent storage for Kubernetes cluster state, including pod metadata and assigned roles. |
 
-### 1.3 Communication paradigms
+## 1.2 Communication Paradigms
 
-**Indirect telemetry communication (intended model).** A robot agent would publish a telemetry update to a shared state service or broker. The controller would read a snapshot without the publisher calling the solver directly, decoupling producers and consumers in space and time. In the current demo, this is represented by a dictionary returned from `get_baseline_state()` and passed synchronously as a function argument; there is no actual publish-subscribe transport, queue, timestamp, or asynchronous network delivery.
+CDK5 identifies interprocess communication, remote invocation, and indirect communication as the primary communication paradigms within distributed systems (pp. 43–45). The swarm architecture incorporates conceptual indirect communication for telemetry ingestion and direct request-reply communication for role reconfiguration.
 
-**Direct request-reply control communication (implemented).** The orchestrator calls the Kubernetes API to read each pod, conditionally sends a `PATCH` for `metadata.labels.ecargo.role`, and receives API responses. The client calls are synchronous from the Python program's perspective. The API server validates and persists accepted changes to cluster state; the orchestrator does not communicate directly with etcd.
+### Indirect Communication — Telemetry Ingestion
 
-The channels therefore differ in coupling: telemetry is conceptually an indirect, decoupled state exchange, whereas role reconciliation is a direct client/server request with a response. Do not describe the current telemetry dictionary as a deployed message broker.
+Indirect communication uses an intermediary to separate information producers from consumers. CDK5 describes this separation through space and time uncoupling, where communicating entities do not necessarily need to know one another or operate simultaneously.
 
-### 1.4 Placement, mapping, and reconfiguration transparency
-
-The agents are modeled as edge entities and the telemetry policy, optimizer, and orchestrator form a centralized logical control tier. In the demo, both the simulated telemetry and control logic run in the same Python process; the Kubernetes pods are separate cluster objects but do not execute the scenario code.
-
-The GRA result changes a pod's `ecargo.role` **label**, which is Kubernetes metadata. A metadata-only patch does not change the pod spec or container image, so it does not request a container restart. The role transition is transparent to the container lifecycle: the pod remains running while its advertised role changes. The application would still need to observe or consume that label for its behavior to change; the provided placeholder container does not implement role-specific behavior. The orchestrator's read-before-patch check makes unchanged assignments idempotent.
-
-## 2. Fundamental Models - CDK5 Section 2.4
-
-### 2.1 Interaction model
-
-<!-- mermaid-checked: no \n, no em-dash/en-dash, no {} in labels, subgraphs are id["label"], arrows are -->|"label"|, all subgraphs closed by end, ids unique -->
 ```mermaid
 flowchart LR
-    IntStart["Phase starts"] --> IntCollect["Collect or construct telemetry snapshot"]
-    IntCollect --> IntPolicy["Track policy computes Q and L bounds"]
-    IntPolicy --> IntSolve["Local ILP solve produces X"]
-    IntSolve --> IntRead["Synchronous API read for each pod"]
-    IntRead --> IntCompare["Compare current and desired role"]
-    IntCompare -->|"role changed"| IntPatch["Synchronous API PATCH"]
-    IntCompare -->|"role unchanged"| IntDone["No write needed"]
-    IntPatch --> IntPersist["API server persists accepted change"]
-    IntPersist --> IntReply["API response to orchestrator"]
-    IntReply --> IntDone
+    A["Robot Agents"] -.->|"Telemetry updates"| B["Telemetry State Bus"]
+    B -->|"State snapshot"| C["Scenario Module"]
+    C -->|"Q and L"| D["GRA Solver"]
 ```
 
-**Ordering and timing.** `run_demo.py` performs a baseline reconciliation, sleeps for two seconds, then injects the scenario and performs another reconciliation. Within each reconciliation, policy calculation and the ILP solve happen locally before the orchestrator makes sequential API reads and any required patches. The solver and Kubernetes client calls are synchronous in this implementation. The diagram's telemetry collection is a logical step; the demo constructs the snapshot locally rather than awaiting asynchronous robot messages.
+*Figure 2: Conceptual indirect telemetry communication.*
 
-**Asynchronous and synchronous assumptions.** The distributed-system model assumes that real edge agents may produce telemetry independently and that updates can be delayed, reordered, duplicated, or temporarily unavailable. The controller should therefore treat a received snapshot as an observation, not as an instantaneous global truth. The implemented API operations are request-reply calls: a successful return indicates the API accepted the request, not that every robot application has already acted on the new role. The current code does not implement telemetry retries, freshness checks, or an asynchronous broker.
+In the intended architecture, robot agents publish hardware and environmental measurements to the telemetry bus, allowing the controller to evaluate swarm conditions without directly requesting measurements from each robot. This resembles the publish-subscribe paradigm.
 
-**Latency bounds.** This project sets no network latency bound or real-time deadline. For a live deployment, measure telemetry publication-to-receipt delay, snapshot assembly time, solver duration, API read/patch duration, and end-to-end event-to-reconciliation time. Define an operational maximum age for telemetry and a reconciliation timeout from the mission's requirements; reject or flag snapshots older than that threshold rather than treating an old value as current. Report measured percentiles and timeout behavior in the demo instead of claiming an unmeasured hard bound.
+### Direct Communication — Kubernetes Request-Reply
 
-**Clock skew and freshness.** `AgentTelemetry` contains no source timestamp, sequence number, or clock information, so the current implementation cannot detect stale or out-of-order telemetry or quantify clock skew. In a distributed deployment, attach a source timestamp and monotonic sequence number to each update, track receive time at the controller, and use synchronized clocks only when comparing absolute timestamps. Bound clock error or use controller receive-time/sequence policies when clocks cannot be trusted. A stale RSSI reading could trigger an unnecessary relay handoff, while a delayed report of a real link failure could postpone one.
+remote invocation is a two-way communication exchange in which a client invokes an operation on a remote server and receives a corresponding response.
 
-### 2.2 Failure model - Track 3 communication decay
-
-<!-- mermaid-checked: no \n, no em-dash/en-dash, no {} in labels, subgraphs are id["label"], arrows are -->|"label"|, all subgraphs closed by end, ids unique -->
 ```mermaid
-flowchart TD
-    FailStart["Track 3 event injected"]
-    FailStart --> FailDecay["robot-a0 moves to 120 m"]
-    FailDecay --> FailRssi["RSSI falls to -91 dBm"]
-    FailRssi --> FailThreshold["Below -85 dBm policy threshold"]
-    FailThreshold --> FailRelay["Policy requires one signal relay"]
-    FailRelay --> FailMidpoint["Midpoint fitness favors robot-a1 at 60 m"]
-    FailMidpoint --> FailSolve["GRA assigns roles using Q and L bounds"]
-    FailSolve --> FailPatch["Orchestrator patches changed role labels"]
-    FailPatch --> FailContinue["Pods remain running; role labels change"]
+sequenceDiagram
+    participant O as Swarm Orchestrator
+    participant A as Kubernetes API Server
+    participant E as etcd
+
+    O->>A: GET pod metadata
+    A-->>O: Current role
+
+    alt Current role differs from optimal role
+        O->>A: PATCH ecargo.role
+        A->>E: Persist updated metadata
+        E-->>A: Confirmation
+        A-->>O: Updated pod response
+    else Roles match
+        Note over O: No modification required
+    end
 ```
 
-The selected failure is **communication degradation**, modeled by `robot-a0` reporting `rssi_dbm = -91.0` below `RSSI_PARTITION_THRESHOLD = -85.0`, at a distance of 120 m. `robot-a1` is positioned at the 60 m midpoint. The policy sets the minimum signal-relay staffing to one; the solver uses spatial fitness to select a relay role. The expected Track 3 outcome in the assignment brief is `robot-a1` becoming `signal-relay` and the standby `robot-a3` becoming `precision-mapper`.
+*Figure 3: Direct request-reply communication during swarm reconciliation.*
 
-This is a deterministic scenario injection, not a live wireless-link test: the pods do not communicate over radio, and the code does not simulate packet drops, retransmissions, or an actual network partition. In an actual omission failure, updates might stop arriving or arrive too late. A production controller should distinguish a low but fresh RSSI measurement from a missing or stale report, and should avoid repeatedly changing roles from incomplete snapshots.
+The orchestrator uses `read_namespaced_pod()` to retrieve each agent's current role and `patch_namespaced_pod()` to update its role when necessary. These operations provide an RPC-like abstraction through the Kubernetes Python client.
 
-**Crash-stop versus graceful reconfiguration.** In a crash-stop model, an agent or pod halts and remains unavailable; the Unit 2 reactive response described by the assignment is to detect the loss and delete or replace a pod. That removes the failed instance but does not itself choose a safe, qualified role for the remaining fleet. Unit 3 instead models a preemptive handoff: it detects degraded suitability from telemetry, computes a new feasible assignment, and updates role metadata before a pod crashes. For Track 3 this is graceful role reconfiguration, not recovery from a crashed pod. The current code does not implement crash detection or pod replacement.
+Unlike indirect telemetry communication, these operations explicitly target a remote service and execute synchronously, with the orchestrator waiting for a response before proceeding.
 
-### 2.3 Security model
+## 1.3 Placement and Mapping
 
-<!-- mermaid-checked: no \n, no em-dash/en-dash, no {} in labels, subgraphs are id["label"], arrows are -->|"label"|, all subgraphs closed by end, ids unique -->
+placement is the mapping of logical entities onto physical distributed infrastructure. Tiered architectures further separate functionality into distinct responsibilities that can be deployed across different processes or physical nodes.
+
+The swarm architecture consists of three logical tiers.
+
+| Tier | Components | Responsibility |
+| :--- | :--- | :--- |
+| **Distributed edge tier** | Robot agent pods | Represents geographically distributed robots with independent hardware capabilities and operational responsibilities. |
+| **Centralized application tier** | Telemetry bus, scenario module, GRA solver, orchestrator | Evaluates global swarm conditions and determines optimal role assignments. |
+| **Kubernetes control plane** | API server and etcd | Manages and persists the operational configuration of the swarm. |
+
+In a physical deployment, robot agents would operate on separate devices connected through a wireless network. In the demonstration, the agents are represented by Kubernetes pods, while their physical characteristics are simulated through telemetry values.
+
+Centralizing the decision-making components allows the GRA solver to evaluate all agents and mission requirements simultaneously. However, this also introduces a dependency on the availability of the centralized controller.
+
+### Dynamic Role Reconfiguration
+
+During Track 3, `inject_scenario_event()` simulates communication degradation by increasing `robot-a0`'s distance to 120 metres and reducing its RSSI to -91 dBm.
+
+The `compute_q_and_bounds()` function detects that the RSSI has fallen below the -85 dBm threshold and requires exactly one signal-relay agent. Qualification scores favour agents positioned near the midpoint between the gateway and the distant robot.
+
+The GRA solver then maximizes overall swarm utility:
+
+$$
+\max \sum_{i=0}^{3}\sum_{j=0}^{5}Q_{ij}X_{ij}
+$$
+
+Subject to each agent receiving exactly one role and all role staffing requirements being satisfied.
+
+The expected resulting configuration is:
+
+| Agent | Baseline Role | Disrupted Role |
+| :--- | :--- | :--- |
+| robot-a0 | Lead scout | Lead scout |
+| robot-a1 | Precision mapper | **Signal relay** |
+| robot-a2 | Cargo carrier | Cargo carrier |
+| robot-a3 | Standby | **Precision mapper** |
+
+These assignments are calculated from telemetry and role constraints rather than hardcoded into the scenario.
+
+### Reconfiguration Transparency
+
+Reconfiguration transparency is achieved by separating an agent's assigned role from its container implementation. The orchestrator modifies only the `ecargo.role` metadata label, leaving the pod specification and running container unchanged.
+
 ```mermaid
-flowchart TD
-    SecEdge["Robot agents and wireless network"]
-    SecBoundary["Untrusted network boundary"]
-    SecIngress["Authenticated telemetry ingress"]
-    SecValidate["Validate identity freshness and range"]
-    SecState["Trusted telemetry snapshot"]
-    SecPolicy["Scenario policy and GRA solver"]
-    SecOrch["Orchestrator identity"]
-    SecApi["Kubernetes API authorization"]
-    SecPods["Pod role labels"]
-    SecAttacker["Spoofing or link tampering"]
-    SecUnauthorized["Unauthorized label PATCH"]
+flowchart LR
+    subgraph Before["Before Reconfiguration"]
+        A["robot-a1"]
+        B["Role: precision-mapper"]
+        C["Running Container"]
+        A --- B
+        A --- C
+    end
 
-    SecEdge -->|"telemetry over protected channel"| SecBoundary
-    SecBoundary -->|"verify signature and freshness"| SecIngress
-    SecIngress --> SecValidate
-    SecValidate -->|"accepted data"| SecState
-    SecState --> SecPolicy
-    SecPolicy --> SecOrch
-    SecOrch -->|"TLS authenticated API request"| SecApi
-    SecApi -->|"RBAC permits only required pod updates"| SecPods
-    SecAttacker -.->|"falsified Q inputs or replay"| SecBoundary
-    SecUnauthorized -.->|"attempted label change"| SecApi
+    subgraph After["After Reconfiguration"]
+        D["robot-a1"]
+        E["Role: signal-relay"]
+        F["Same Running Container"]
+        D --- E
+        D --- F
+    end
+
+    B -->|"Metadata PATCH"| E
+    C -.->|"No restart required"| F
 ```
 
-**Trust boundaries and attack surface.** Field agents and wireless links are outside the control-plane trust boundary. Telemetry ingestion is a potential input attack surface because false battery, LiDAR, payload, distance, or RSSI values can distort `Q[i,j]` and produce an unsafe assignment. The orchestrator's Kubernetes credentials and its `PATCH` requests are a separate high-impact boundary: a compromised or over-privileged identity could alter pod labels or other resources. A network attacker could also attempt to read, modify, or replay telemetry in transit.
+*Figure 4: Role reassignment through Kubernetes metadata patching.*
 
-**Threats and concrete mitigations.**
+This also relates to the architectural pattern of reflection described in CDK5 (p. 58). The orchestrator performs introspection by retrieving current pod metadata and a form of intercession by dynamically modifying the assigned roles.
 
-| Threat | Potential effect | Mitigation |
-|---|---|---|
-| Spoofed or replayed telemetry | False qualification scores, incorrect relay selection, or unsafe role assignment. | Authenticate each agent; sign telemetry with per-agent keys; validate signatures, sequence numbers, timestamps/freshness, identity-to-agent mapping, and plausible metric ranges before calculating `Q`. Protect and rotate signing keys. |
-| Wireless man-in-the-middle or tampering | Altered, observed, delayed, or replayed telemetry. | Use mutually authenticated encryption on agent-to-gateway links where supported; verify payload signatures end-to-end; reject stale sequence numbers and surface missing updates. |
-| Unauthorized Kubernetes `PATCH` | Attacker changes role labels or other pod metadata, disrupting scheduling or control decisions. | Run the orchestrator under a dedicated ServiceAccount with least-privilege RBAC limited to the required namespace and pod read/patch operations. Keep credentials out of source control, enable audit logging, and restrict network access to the API server. |
-| API credential interception or misuse | Unauthorized control-plane actions. | Use Kubernetes API HTTPS with certificate validation and short-lived ServiceAccount tokens or client certificates. Configure mutual TLS only where the client-to-API path explicitly supports and requires client certificates; do not assume the demo configures it. Rotate credentials and monitor denied and successful writes. |
+The orchestrator only patches pods whose roles differ from their calculated assignments, making reconciliation idempotent for an unchanged desired configuration.
 
-These are recommended controls, not controls implemented by this repository. The demo uses the user's local Kubernetes configuration (or attempts in-cluster configuration); it defines no ServiceAccount/RBAC policy, telemetry transport, signature verification, or security tests. HTTPS protects the client-to-API channel when configured correctly, but it does not authenticate or validate telemetry that the Python process receives.
+In the current demonstration, the containers do not execute role-specific robotic behaviour. Therefore, reconfiguration transparency is demonstrated at the Kubernetes metadata level without requiring container restarts.
+
+## References
+
+Coulouris, G., Dollimore, J., Kindberg, T., & Blair, G. (2012). *Distributed Systems: Concepts and Design* (5th ed.). Pearson.
+
+| CDK5 Pages | Referenced Concepts |
+| :--- | :--- |
+| 42–43 | Communicating entities |
+| 43–44 | Remote invocation and request-reply |
+| 44–45 | Indirect communication and publish-subscribe |
+| 46 | Client-server architecture |
+| 48–49 | Placement and mapping |
+| 52–54 | Tiered architecture |
+| 58 | Reflection, introspection, and intercession |
+
+---
